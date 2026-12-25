@@ -1,0 +1,444 @@
+################################################################################
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+# limitations under the License.
+################################################################################
+
+on:
+  workflow_call:
+    inputs:
+      flink_url:
+        description: "Url to Flink binary. If not set the URL is inferred from the version parameter."
+        required: false
+        type: string
+      flink_version:
+        description: "Flink version to test against (e.g. '2.3' or '2.3.0' resolves to latest 2.3.x patch unless pin_exact_flink_version is true; '*-SNAPSHOT' is passed through)."
+        required: true
+        type: string
+      jdk_version:
+        description: "Jdk version to test against."
+        required: false
+        default: 11
+        type: string
+      cache_flink_binary:
+        description: "Whether to cache the Flink binary. Defaults to false when 'flink_url' is set; otherwise inferred from the version (true for releases, false for SNAPSHOTs)."
+        required: false
+        type: boolean
+      pin_exact_flink_version:
+        description: "If true, disable automatic latest-patch resolution and test the exact 'flink_version' specified."
+        required: false
+        default: false
+        type: boolean
+      timeout_global:
+        description: "The timeout in minutes for the entire workflow."
+        required: false
+        type: number
+        default: 80
+      timeout_test:
+        description: "The timeout in minutes for the test compile&step."
+        required: false
+        type: number
+        default: 50
+      run_dependency_convergence:
+        description: "Whether to run the dependency convergence check"
+        required: false
+        type: boolean
+        default: true
+      skip_archunit_tests:
+        description: "Whether to skip the archunit tests"
+        required: false
+        type: boolean
+        default: false
+      connector_branch:
+        description: "Branch that need to be checked out"
+        required: false
+        type: string
+      optional_maven_profiles:
+        description: "Optional maven profiles."
+        required: false
+        type: string
+
+jobs:
+  resolve_flink_version:
+    uses: apache/flink-connector-shared-utils/.github/workflows/_resolve_flink_version.yml@ci_utils
+    with:
+      flink_version: ${{ inputs.flink_version }}
+      flink_url: ${{ inputs.flink_url }}
+      cache_flink_binary: ${{ inputs.cache_flink_binary }}
+      pin_exact_flink_version: ${{ inputs.pin_exact_flink_version }}
+
+  compile_and_test:
+    needs: [resolve_flink_version]
+    name: "compile_and_test (Flink ${{ needs.resolve_flink_version.outputs.resolved_version }}, JDK ${{ matrix.jdk }})"
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        jdk: ${{ fromJSON(format('[{0}]', inputs.jdk_version)) }}
+    timeout-minutes: ${{ inputs.timeout_global }}
+    env:
+      RESOLVED_FLINK_VERSION: ${{ needs.resolve_flink_version.outputs.resolved_version }}
+      MVN_COMMON_OPTIONS: -U -B --no-transfer-progress -Dflink.version=${{ needs.resolve_flink_version.outputs.resolved_version }}
+      MVN_CONNECTION_OPTIONS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.httpconnectionManager.ttlSeconds=120
+      FLINK_CACHE_DIR: "/tmp/cache/flink"
+      MVN_BUILD_OUTPUT_FILE: "/tmp/mvn_build_output.out"
+      MVN_LICENSE_OUTPUT_FILE: "/tmp/mvn_license_output.out"
+      MVN_VALIDATION_DIR: "/tmp/flink-validation-deployment"
+      binary_url: ${{ needs.resolve_flink_version.outputs.binary_url }}
+      checksum_url: ${{ needs.resolve_flink_version.outputs.checksum_url }}
+      checksum_mode: ${{ needs.resolve_flink_version.outputs.checksum_mode }}
+      source_host: ${{ needs.resolve_flink_version.outputs.source_host }}
+      cache_binary: ${{ needs.resolve_flink_version.outputs.cache_binary }}
+      cache_key: ${{ needs.resolve_flink_version.outputs.cache_key }}
+      cache_restore_key: ${{ needs.resolve_flink_version.outputs.cache_restore_key }}
+    steps:
+      - run: echo "Running CI pipeline for Flink ${{ env.RESOLVED_FLINK_VERSION }} / JDK ${{ matrix.jdk }}"
+
+      - name: Check out repository code
+        uses: actions/checkout@v7
+        with:
+          ref: "${{ inputs.connector_branch }}"
+
+      - name: Set JDK
+        uses: actions/setup-java@v6.0.1
+        with:
+          java-version: ${{ matrix.jdk }}
+          distribution: 'temurin'
+          cache: maven
+
+      - name: Read maven version
+        if: ${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') != '' }}
+        # extract version from property 
+        # distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.8.6/apache-maven-3.8.6-bin.zip
+        # => MAVEN_VERSION=3.8.6
+        run: cat .mvn/wrapper/maven-wrapper.properties | grep distributionUrl | grep -o -E "/[0-9]+\.[0-9]+\.[0-9]+/" | tr -d '/' | (echo -n "MAVEN_VERSION=" && cat) >> $GITHUB_ENV
+        
+      - name: Setup Maven with mvnw version or version 3.8.6
+        uses: stCarolas/setup-maven@v5.1
+        with:
+          maven-version: 3.9.16
+
+      - name: Install the parent under test
+        run: |
+          git clone -q --depth 1 -b FLINK-42082 https://github.com/slachiewicz/flink-connector-shared-utils /tmp/parent
+          git -C /tmp/parent log -1 --format='parent %H %s'
+          mvn -B --no-transfer-progress -f /tmp/parent/pom.xml install
+
+      - name: "Enable dependency convergence check"
+        if: ${{ inputs.run_dependency_convergence }}
+        run: echo "MVN_DEPENDENCY_CONVERGENCE=-Dflink.convergence.phase=install -Pcheck-convergence" >> $GITHUB_ENV
+
+      - name: "Enable optional maven profiles"
+        if: ${{ inputs.optional_maven_profiles }}
+        run: echo "MVN_COMMON_OPTIONS=${MVN_COMMON_OPTIONS} -P ${{ inputs.optional_maven_profiles }}" >> $GITHUB_ENV
+
+      - name: "Set java11 compile target if required"
+        if: ${{ matrix.jdk == 11 }}
+        run: echo "MVN_COMMON_OPTIONS=${MVN_COMMON_OPTIONS} -P java11-target" >> $GITHUB_ENV
+
+      - name: "Disable archunit tests"
+        if: ${{ inputs.skip_archunit_tests }}
+        run: echo "MVN_ARCHUNIT_TESTS=-DadditionalExcludes=**/*ArchitectureTest.java" >> $GITHUB_ENV
+
+      - name: Create cache dirs
+        run: mkdir -p ${{ env.FLINK_CACHE_DIR }}
+
+      - name: Restore cached Flink binary
+        if: ${{ env.cache_binary == 'true' }}
+        uses: actions/cache/restore@v6.1.0
+        id: restore-cache-flink
+        with:
+          path: ${{ env.FLINK_CACHE_DIR }}
+          key: ${{ env.cache_key }}
+          restore-keys: ${{ env.cache_restore_key }}
+
+      - name: Download and verify Flink binary
+        shell: bash
+        if: ${{ steps.restore-cache-flink.outputs.cache-matched-key == '' }}
+        env:
+          BINARY_URL: ${{ env.binary_url }}
+          CHECKSUM_URL: ${{ env.checksum_url }}
+          CHECKSUM_MODE: ${{ env.checksum_mode }}
+          SOURCE_HOST: ${{ env.source_host }}
+          RESOLVED_VERSION: ${{ env.RESOLVED_FLINK_VERSION }}
+          TARGET_DIR: ${{ env.FLINK_CACHE_DIR }}
+        run: |
+          set -euo pipefail
+
+          CURL_RETRY_MAX="${CURL_RETRY_MAX:-3}"
+          CURL_RETRY_DELAY="${CURL_RETRY_DELAY:-5}"
+          CURL_CONNECT_TIMEOUT="${CURL_CONNECT_TIMEOUT:-20}"
+          CURL_SPEED_LIMIT="${CURL_SPEED_LIMIT:-10240}"
+          CURL_SPEED_TIME="${CURL_SPEED_TIME:-60}"
+
+          compute_sha512() {
+            if command -v sha512sum >/dev/null 2>&1; then
+              sha512sum "$1" | awk '{print $1}'
+            else
+              shasum -a 512 "$1" | awk '{print $1}'
+            fi
+          }
+
+          download_with_retry() {
+            local url="$1"
+            local dest="$2"
+            local attempt=1
+            local max_attempts=$((CURL_RETRY_MAX + 1))
+            local code="000"
+            local rc=0
+            while [[ "$attempt" -le "$max_attempts" ]]; do
+              code=$(curl -sS -L -o "$dest" -w '%{http_code}' \
+                --connect-timeout "$CURL_CONNECT_TIMEOUT" \
+                --speed-limit "$CURL_SPEED_LIMIT" \
+                --speed-time "$CURL_SPEED_TIME" \
+                "$url" 2>"${dest}.err") && rc=0 || rc=$?
+              code="${code:-000}"
+              if [[ "$rc" -eq 0 ]] && [[ "$code" == "200" || "$code" == "206" ]]; then
+                rm -f "${dest}.err"
+                echo "$code"
+                return 0
+              fi
+              if [[ "$code" == "404" || "$code" == "403" ]]; then
+                rm -f "$dest" "${dest}.err"
+                echo "$code"
+                return 1
+              fi
+              if [[ "$attempt" -lt "$max_attempts" ]]; then
+                local wait_s=$((CURL_RETRY_DELAY * attempt))
+                echo "Transient HTTP ${code} (curl exit ${rc}) downloading ${url} (attempt ${attempt}/${max_attempts}); retrying in ${wait_s}s..." >&2
+                sleep "$wait_s"
+              fi
+              attempt=$((attempt + 1))
+            done
+            echo "Giving up on ${url} after ${max_attempts} attempts (HTTP ${code}, curl exit ${rc})." >&2
+            if [[ -s "${dest}.err" ]]; then
+              cat "${dest}.err" >&2
+            fi
+            rm -f "$dest" "${dest}.err"
+            echo "$code"
+            return 1
+          }
+
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          tarball="${tmp_dir}/flink-${RESOLVED_VERSION}.tgz"
+          sha_file="${tmp_dir}/flink-${RESOLVED_VERSION}.tgz.sha512"
+
+          dl_code=""
+          if ! dl_code=$(download_with_retry "$BINARY_URL" "$tarball"); then
+            echo "::error::Failed to download Flink ${RESOLVED_VERSION} binary from ${BINARY_URL} (HTTP ${dl_code})."
+            exit 1
+          fi
+          echo "Downloaded from host: ${SOURCE_HOST} (HTTP ${dl_code})"
+
+          checksum_result="OK"
+          sha_code=""
+          if sha_code=$(download_with_retry "$CHECKSUM_URL" "$sha_file"); then
+            first_line=$(head -n 1 "$sha_file")
+            if [[ "$first_line" == *:* ]]; then
+              expected_hash=$(sed 's/^[^:]*://' "$sha_file" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+            else
+              expected_hash=$(awk '{print $1; exit}' "$sha_file" | tr '[:upper:]' '[:lower:]')
+            fi
+            if [[ ! "$expected_hash" =~ ^[0-9a-f]{128}$ ]]; then
+              echo "::error::Malformed SHA-512 checksum file from ${CHECKSUM_URL}."
+              exit 1
+            fi
+            actual_hash=$(compute_sha512 "$tarball" | tr '[:upper:]' '[:lower:]')
+            if [[ "$expected_hash" != "$actual_hash" ]]; then
+              echo "::error::SHA-512 checksum mismatch for Flink ${RESOLVED_VERSION} from ${BINARY_URL} (expected=${expected_hash}, actual=${actual_hash})."
+              exit 1
+            fi
+            echo "Checksum verification (sha512): OK"
+          else
+            if [[ "$CHECKSUM_MODE" == "best_effort" && "$sha_code" == "404" ]]; then
+              checksum_result="SKIPPED (custom flink_url .sha512 returned HTTP 404)"
+              echo "::notice::No .sha512 found at ${CHECKSUM_URL} (HTTP 404) for custom flink_url; proceeding without checksum verification."
+            else
+              echo "::error::Failed to download SHA-512 checksum from ${CHECKSUM_URL} (HTTP ${sha_code})."
+              exit 1
+            fi
+          fi
+
+          tar -xzf "$tarball" -C "$TARGET_DIR"
+          echo "checksum_result=${checksum_result}" >> "${GITHUB_ENV}"
+
+      - name: Cache Flink binary
+        if: ${{ env.cache_binary == 'true' && github.event_name != 'pull_request' && steps.restore-cache-flink.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6.1.0
+        id: cache-flink
+        with:
+          path: ${{ env.FLINK_CACHE_DIR }}
+          key: ${{ env.cache_key }}
+
+      - name: Verify Flink binary and print provenance
+        shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.flink_version }}
+          RESOLVED_VERSION: ${{ env.RESOLVED_FLINK_VERSION }}
+          SOURCE_HOST: ${{ env.source_host }}
+          CACHE_BINARY: ${{ env.cache_binary }}
+          CACHE_KEY: ${{ env.cache_key }}
+          CACHE_HIT: ${{ steps.restore-cache-flink.outputs.cache-hit }}
+          CACHE_MATCHED_KEY: ${{ steps.restore-cache-flink.outputs.cache-matched-key }}
+          CHECKSUM_RESULT: ${{ env.checksum_result }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_DIR: ${{ env.FLINK_CACHE_DIR }}
+          MATRIX_JDK: ${{ matrix.jdk }}
+        run: |
+          set -euo pipefail
+
+          dist_dir="${TARGET_DIR}/flink-${RESOLVED_VERSION}"
+          if [[ ! -d "$dist_dir" ]]; then
+            echo "::error::Expected Flink distribution directory '${dist_dir}' was not found after restore/extract."
+            exit 1
+          fi
+
+          if [[ "$CACHE_BINARY" != "true" ]]; then
+            cache_status="disabled"
+          elif [[ "$CACHE_HIT" == "true" ]]; then
+            cache_status="hit (key=${CACHE_KEY})"
+          elif [[ -n "$CACHE_MATCHED_KEY" ]]; then
+            cache_status="migrated (matched_key=${CACHE_MATCHED_KEY})"
+          else
+            cache_status="miss (key=${CACHE_KEY})"
+          fi
+
+          checksum_display="${CHECKSUM_RESULT:-skipped (from cache)}"
+          cache_saved="no"
+          if [[ "$CACHE_BINARY" == "true" && "$EVENT_NAME" != "pull_request" && "$CACHE_HIT" != "true" ]]; then
+            cache_saved="yes (key=${CACHE_KEY})"
+          fi
+
+          echo "Flink binary provenance: requested=${REQUESTED_VERSION} resolved=${RESOLVED_VERSION} source=${SOURCE_HOST} checksum=${checksum_display} cache=${cache_status} saved=${cache_saved}"
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            {
+              echo "### Flink Binary Provenance (JDK ${MATRIX_JDK:-unknown})"
+              echo "| Requested | Resolved | Source Host | Checksum | Cache | Cache Saved |"
+              echo "| :--- | :--- | :--- | :--- | :--- | :--- |"
+              echo "| \`${REQUESTED_VERSION}\` | \`${RESOLVED_VERSION}\` | \`${SOURCE_HOST}\` | ${checksum_display} | ${cache_status} | ${cache_saved} |"
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Compile and test
+        timeout-minutes: ${{ inputs.timeout_test }}
+        run: |
+          set -o pipefail
+
+          mvn clean deploy ${MVN_COMMON_OPTIONS} \
+            -Dorg.slf4j.simpleLogger.log.org.apache.maven.plugins.shade.mojo.ShadeMojo=debug \
+            -DaltDeploymentRepository=validation_repository::default::file:${{ env.MVN_VALIDATION_DIR }} \
+            -Dscala-2.12 \
+            -Prun-end-to-end-tests -DdistDir=${{ env.FLINK_CACHE_DIR }}/flink-${{ env.RESOLVED_FLINK_VERSION }} \
+            ${{ env.MVN_DEPENDENCY_CONVERGENCE }} \
+            ${{ env.MVN_ARCHUNIT_TESTS }} \
+            ${{ env.MVN_CONNECTION_OPTIONS }} \
+            -Dlog4j.configurationFile=file://$(pwd)/tools/ci/log4j.properties \
+            | tee ${{ env.MVN_BUILD_OUTPUT_FILE }}
+
+      - name: Upload surefire reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports-jdk${{ matrix.jdk }}
+          path: '**/target/surefire-reports/TEST-*.xml'
+          retention-days: 14
+
+      # Maven 3.9 prints mojo banners using the plugin's goal prefix ("deploy:<version>:deploy")
+      # rather than its artifactId ("maven-deploy-plugin:<version>:deploy"). flink-ci-tools'
+      # DeployParser and DependencyParser match on the artifactId spelling, so on Maven 3.9 they
+      # extract 0 modules and the NOTICE half of the license check silently degrades to a no-op
+      # that still exits 0. Rewrite the two affected banners back to the 3.8 spelling.
+      # Remove the two banner substitutions once connectors use the parser fix from FLINK-40459.
+      # ShadeParser also counts skipped POMs as bundled. Drop those records from the checker input.
+      - name: Prepare Maven build log for the license checker
+        run: |
+          sed -E \
+            -e 's/^(\[INFO\] --- )deploy:/\1maven-deploy-plugin:/' \
+            -e 's/^(\[INFO\] --- )dependency:/\1maven-dependency-plugin:/' \
+            -e '/Skipping pom dependency .* in the shaded jar/d' \
+            ${MVN_BUILD_OUTPUT_FILE} > ${MVN_BUILD_OUTPUT_FILE}.normalized
+          mv ${MVN_BUILD_OUTPUT_FILE}.normalized ${MVN_BUILD_OUTPUT_FILE}
+
+      - name: Check licensing
+        run: |
+          set -o pipefail
+
+          # Log config for this step only. The repo's tools/ci/log4j.properties differs per
+          # connector and per release branch (some set rootLogger.level = OFF, others shadow
+          # org.apache.flink at WARN), so it cannot be relied on to surface the checker's own
+          # output that the assertion below reads.
+          LICENSE_LOG_CONFIG=$(mktemp -d)/log4j.properties
+          cat > ${LICENSE_LOG_CONFIG} <<'LOG4J'
+          rootLogger.level = WARN
+          rootLogger.appenderRef.console.ref = STDOUT
+          appender.console.name = STDOUT
+          appender.console.type = CONSOLE
+          appender.console.layout.type = PatternLayout
+          appender.console.layout.pattern = %-5p %c{1} - %m%n
+          logger.licensechecker.name = org.apache.flink.tools.ci.licensecheck
+          logger.licensechecker.level = INFO
+          LOG4J
+
+          mvn ${MVN_COMMON_OPTIONS} exec:java@check-license -N \
+            -Dexec.args="${{ env.MVN_BUILD_OUTPUT_FILE }} $(pwd) ${{ env.MVN_VALIDATION_DIR }}" \
+            ${{ env.MVN_CONNECTION_OPTIONS }} \
+            -Dlog4j.configurationFile=file://${LICENSE_LOG_CONFIG} \
+            | tee ${MVN_LICENSE_OUTPUT_FILE}
+
+          # A green exit is not evidence that the NOTICE check ran: when the build log cannot be
+          # parsed the checker reports 0 deployed modules, demotes every NOTICE entry to a
+          # TOLERATED "not bundled, but listed" warning and still exits 0. Require a non-zero
+          # module count so a silently skipped check fails the build instead.
+          if ! grep -qE "Extracted [1-9][0-9]* modules that were deployed" ${MVN_LICENSE_OUTPUT_FILE}; then
+            echo "::error::The license check did not inspect any deployed module; refusing to pass it as green."
+            exit 1
+          fi
+
+      - name: Print JVM thread dumps when cancelled
+        if: ${{ failure() }}
+        run: |
+          # ----------------------------------------------------------------------------
+          # Copyright 2023 The Netty Project
+          #
+          # ----------------------------------------------------------------------------
+          # Source: https://github.com/netty/netty/blob/main/.github/actions/thread-dump-jvms/action.yml
+          echo "$OSTYPE"
+          if [[ "$OSTYPE" == "linux-gnu"* ]] && command -v sudo &> /dev/null; then
+            echo "Setting up JVM thread dumps"
+            # use jattach so that Java processes in docker containers are also covered
+            # download jattach
+            curl -s -L -o /tmp/jattach https://github.com/apangin/jattach/releases/download/v2.1/jattach
+            if command -v sha256sum &> /dev/null; then
+              # verify hash of jattach binary
+              sha256sum -c <(echo "07885fdc782e02e7302c6d190f54c3930afa10a38140365adf54076ec1086a8e  /tmp/jattach") || exit 1
+            fi
+            chmod +x /tmp/jattach
+            for java_pid in $(sudo pgrep java); do
+              echo "----------------------- pid $java_pid -----------------------"
+              echo "command line: $(sudo cat /proc/$java_pid/cmdline | xargs -0 echo)"
+              sudo /tmp/jattach $java_pid jcmd VM.command_line || true
+              sudo /tmp/jattach $java_pid jcmd "Thread.print -l"
+              sudo /tmp/jattach $java_pid jcmd GC.heap_info || true
+            done
+          else
+            for java_pid in $(jps -q -J-XX:+PerfDisableSharedMem); do
+              echo "----------------------- pid $java_pid -----------------------"
+              jcmd $java_pid VM.command_line || true
+              jcmd $java_pid Thread.print -l
+              jcmd $java_pid GC.heap_info || true
+            done
+          fi
+          exit 0
